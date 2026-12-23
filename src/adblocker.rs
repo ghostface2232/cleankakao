@@ -6,6 +6,10 @@
 // SetWindowRgn on KakaoTalk/CEF windows: clipping those compositor-backed
 // children can leave the main client area black until KakaoTalk repaints or
 // restarts.
+//
+// The above applies to the legacy EVA client; the Qt client is handled in `qt`.
+
+mod qt;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -30,9 +34,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
 use crate::config::Config;
-use crate::constants::KAKAOTALK_EXE;
+use crate::constants::is_kakaotalk_exe;
 use crate::process_watcher::find_kakaotalk_main_hwnd;
 use crate::win32::{class_name, is_window_visible, window_text};
+use qt::QtAds;
 
 // The bottom ad strip is covered by shrinking the main-view height by 31 px;
 // the lock-screen view only needs the 2 px shadow compensation on width.
@@ -96,6 +101,7 @@ pub struct AdBlocker {
     config: Arc<RwLock<Config>>,
     main_hwnd: Option<HWND>,
     original: HashMap<isize, WindowState>,
+    qt_ads: Option<QtAds>,
 }
 
 // SAFETY: HWND values are opaque Win32 handles that may be passed between
@@ -110,6 +116,7 @@ impl AdBlocker {
             config,
             main_hwnd: None,
             original: HashMap::new(),
+            qt_ads: None,
         }
     }
 
@@ -120,10 +127,11 @@ impl AdBlocker {
     pub fn reset(&mut self) {
         self.main_hwnd = None;
         self.original.clear();
+        self.qt_ads = None;
     }
 
     pub fn has_pending_restore(&self) -> bool {
-        !self.original.is_empty()
+        !self.original.is_empty() || self.qt_ads.is_some()
     }
 
     pub fn apply_all(&mut self) {
@@ -142,7 +150,7 @@ impl AdBlocker {
     }
 
     fn apply(&mut self, main: Option<HWND>, pid: u32) {
-        if pid == 0 || !process_image_is(pid, KAKAOTALK_EXE) {
+        if pid == 0 || !is_kakaotalk_process(pid) {
             return;
         }
 
@@ -164,6 +172,9 @@ impl AdBlocker {
             for ad in self.find_main_window_ads(main, pid) {
                 self.remove_ad(&ad, pid);
             }
+            self.sync_qt_ads(main, pid);
+        } else if let Some(ads) = self.qt_ads.take() {
+            ads.restore();
         }
 
         if cfg.ad_block_popup
@@ -177,7 +188,25 @@ impl AdBlocker {
         }
     }
 
+    fn sync_qt_ads(&mut self, main: HWND, pid: u32) {
+        if let Some(ads) = self.qt_ads.take_if(|ads| !ads.is_live()) {
+            ads.restore();
+        }
+        if self.qt_ads.is_none() {
+            self.qt_ads = QtAds::find(main, pid);
+        }
+        if let Some(ads) = &mut self.qt_ads {
+            ads.apply();
+        }
+    }
+
     pub fn restore_all(&mut self) {
+        if let Some(ads) = self
+            .qt_ads
+            .take_if(|ads| !ads.is_live() || (!is_iconic(ads.main) && is_window_visible(ads.main)))
+        {
+            ads.restore();
+        }
         if self.original.is_empty() {
             return;
         }
@@ -196,7 +225,7 @@ impl AdBlocker {
         let mut redraw_main_for_pid = None;
         for (raw, state) in states {
             let hwnd = HWND(raw as *mut c_void);
-            if window_pid(hwnd) != state.pid || !process_image_is(state.pid, KAKAOTALK_EXE) {
+            if window_pid(hwnd) != state.pid || !is_kakaotalk_process(state.pid) {
                 continue;
             }
 
@@ -461,7 +490,7 @@ unsafe extern "system" fn enum_top_level_by_image(hwnd: HWND, lparam: LPARAM) ->
         return BOOL(1);
     }
     let pid = window_pid(hwnd);
-    if pid == 0 || !process_image_is(pid, KAKAOTALK_EXE) {
+    if pid == 0 || !is_kakaotalk_process(pid) {
         return BOOL(1);
     }
     if (get_style(hwnd) as u32) & WS_POPUP.0 != 0 {
@@ -778,7 +807,7 @@ fn update_window(hwnd: HWND) {
     let _ = unsafe { RedrawWindow(Some(hwnd), None, None, FLAGS) };
 }
 
-fn process_image_is(pid: u32, target_exe: &str) -> bool {
+fn is_kakaotalk_process(pid: u32) -> bool {
     // SAFETY: OpenProcess with PROCESS_QUERY_LIMITED_INFORMATION is the
     // documented minimum access for QueryFullProcessImageNameW.
     let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
@@ -808,8 +837,7 @@ fn process_image_is(pid: u32, target_exe: &str) -> bool {
     let full = String::from_utf16_lossy(&buf[..size as usize]);
     full.rsplit(['\\', '/'])
         .next()
-        .map(|name| name.eq_ignore_ascii_case(target_exe))
-        .unwrap_or(false)
+        .is_some_and(is_kakaotalk_exe)
 }
 
 #[cfg(test)]
@@ -859,6 +887,16 @@ mod tests {
         }
         assert!(!is_bottom_banner_rect(&main, &rect(0, 650, 419, 800)));
         assert!(!is_bottom_banner_rect(&main, &rect(0, 630, 600, 780)));
+    }
+
+    #[test]
+    fn qt_banner_geometry_matches_observed_window() {
+        // Observed at 150% scaling, in the logical pixels this DPI-unaware
+        // process sees.
+        let main = rect(2006, 197, 2421, 979);
+        let banner = rect(2013, 871, 2413, 971);
+
+        assert!(is_bottom_banner_rect(&main, &banner));
     }
 
     #[test]

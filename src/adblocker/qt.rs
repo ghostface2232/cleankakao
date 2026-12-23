@@ -1,0 +1,517 @@
+// Ad removal for the Qt-based client (KakaoTalkUI.exe).
+//
+// The main view is a single HWND, so no pane can be stretched over the ad. The
+// ad slot below the content comes in two forms: painted by KakaoTalk into the
+// main window itself, or covered by a separate WebView2 window owned by it.
+// Clip the slot off the main window with a window region, which handles the
+// first form, and hide the WebView2 window for the second. The main window is
+// grown by the slot height first, so its visible size stays what the user chose
+// and the content fills the former slot.
+//
+// Only the accessibility tree tells the content area and the slot apart.
+
+mod frame;
+
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use log::{debug, warn};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, CreateRoundRectRgn, DeleteObject, GetWindowRgnBox, RGN_ERROR, SetWindowRgn,
+};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation8, IUIAutomation2, TreeScope_Children, UIA_BoundingRectanglePropertyId,
+    UIA_ClassNamePropertyId,
+};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
+    SetThreadDpiAwarenessContext,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GWL_STYLE, GetClientRect, IsZoomed, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOWNA,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOZORDER,
+    SetWindowLongW, SetWindowPos, ShowWindow, WS_CAPTION, WS_POPUP, WS_THICKFRAME,
+};
+
+use super::{
+    enum_related_process_windows, get_style, has_chrome_descendant, is_bottom_banner_rect,
+    is_kakaotalk_process, monitor_work_area, parent_hwnd, window_pid, window_rect,
+};
+use crate::config::config_dir;
+use crate::win32::{class_name, is_qt_window_class, is_window_visible};
+use frame::FrameWindow;
+
+const SLOT_HEIGHT: f32 = 100.0;
+const SLOT_HEIGHT_TOLERANCE: f32 = 3.0;
+// A hung KakaoTalk must not stall the worker threads for UIA's default 20 s.
+const UIA_TIMEOUT_MS: u32 = 500;
+
+/// DWM draws a border and shadow around the unclipped window as long as it has
+/// either style. `FrameWindow` replaces them at the visible size.
+const FRAME_STYLE: u32 = WS_CAPTION.0 | WS_THICKFRAME.0;
+
+/// The slot also goes missing while KakaoTalk switches views or re-lays out.
+const SLOT_MISSING_GRACE: Duration = Duration::from_millis(700);
+/// KakaoTalk occasionally drops the region for a moment while being resized, so
+/// only a long run of failures means that it really rejects regions.
+const MAX_REGION_FAILURES: u32 = 20;
+
+/// The frame window resizes and clips the main window from its own thread.
+/// Hold this from measuring the window until its region is set.
+static REGION_LOCK: Mutex<()> = Mutex::new(());
+
+pub(super) struct QtAds {
+    pub(super) main: HWND,
+    pid: u32,
+    /// The WebView2 banner window we hid, if any.
+    banner: Option<HWND>,
+    /// Height clipped off the main window, in physical px.
+    clipped: Option<i32>,
+    frame: Option<FrameWindow>,
+    slot_missing_since: Option<Instant>,
+    /// Consecutive failures; at the maximum we give up instead of retrying
+    /// forever.
+    region_failures: u32,
+}
+
+impl QtAds {
+    pub(super) fn find(main: HWND, pid: u32) -> Option<Self> {
+        if !is_qt_window_class(&class_name(main)) {
+            return None;
+        }
+        // Chat windows can share the main window's title, so require an ad.
+        let banner = find_banner(main, pid);
+        if banner.is_none() && !matches!(find_slot(main), Ok(Some(_))) {
+            return None;
+        }
+        debug!("Qt ads found: main={:?} banner={banner:?}", main.0);
+        Some(Self {
+            main,
+            pid,
+            banner: None,
+            clipped: None,
+            frame: None,
+            slot_missing_since: None,
+            region_failures: 0,
+        })
+    }
+
+    pub(super) fn is_live(&self) -> bool {
+        window_pid(self.main) == self.pid
+    }
+
+    pub(super) fn apply(&mut self) {
+        if let Some(banner) = find_banner(self.main, self.pid) {
+            self.banner = Some(banner);
+            // SAFETY: `banner` belongs to the verified KakaoTalk PID.
+            let _ = unsafe { ShowWindow(banner, SW_HIDE) };
+        }
+
+        match find_slot(self.main) {
+            Ok(Some(slot)) => {
+                self.slot_missing_since = None;
+                self.clip(slot);
+            }
+            Ok(None) => {
+                let since = *self.slot_missing_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= SLOT_MISSING_GRACE {
+                    self.unclip();
+                }
+            }
+            // Keep the current state rather than flicker on a transient failure.
+            Err(e) => debug!("failed to query the Qt ad slot: {e}"),
+        }
+    }
+
+    /// The main window must be visible: showing the owned banner under a hidden
+    /// main window would leave it floating on the desktop.
+    pub(super) fn restore(mut self) {
+        if !self.is_live() || !is_kakaotalk_process(self.pid) {
+            return;
+        }
+        self.unclip();
+        if let Some(banner) = self
+            .banner
+            .filter(|hwnd| window_pid(*hwnd) == self.pid && parent_hwnd(*hwnd) == Some(self.main))
+        {
+            // SAFETY: `banner` belongs to the verified KakaoTalk PID.
+            let _ = unsafe { ShowWindow(banner, SW_SHOWNA) };
+        }
+    }
+
+    fn clip(&mut self, slot: i32) {
+        if self.region_failures >= MAX_REGION_FAILURES {
+            return;
+        }
+        // Window regions are in physical pixels.
+        let _dpi = PhysicalPixels::enter();
+        self.clipped = Some(slot);
+        if get_style(self.main) as u32 & FRAME_STYLE != 0 {
+            at_normal_size(self.main, || remove_frame(self.main, slot));
+        }
+
+        if is_zoomed(self.main) {
+            // KakaoTalk pins its content to the work area while maximized, so
+            // the slot cannot be pushed out of view.
+            if region_box(self.main) != Region::None {
+                set_region(self.main, None);
+            }
+            // Windows maximizes a frameless window over the taskbar.
+            if let Some(work) = monitor_work_area(self.main)
+                && window_rect(self.main) != Some(work)
+            {
+                set_style(self.main, get_style(self.main) as u32, work);
+            }
+            return;
+        }
+        let region_lock = REGION_LOCK.lock().unwrap();
+        let Some(rect) = window_rect(self.main) else {
+            return;
+        };
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+        if height <= slot {
+            return;
+        }
+        save_grown_height(height);
+
+        let clip = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height - slot,
+        };
+        if region_box(self.main) != Region::Box(clip) {
+            let radius = frame::region_radius(window_dpi(self.main));
+            set_region(self.main, Some((clip.right, clip.bottom, radius)));
+        }
+        let applied = region_box(self.main) != Region::None;
+        drop(region_lock);
+
+        if applied {
+            self.region_failures = 0;
+            if self.frame.is_none() {
+                self.frame = FrameWindow::spawn(self.main);
+            }
+        } else {
+            self.region_failures += 1;
+            if self.region_failures == MAX_REGION_FAILURES {
+                warn!("KakaoTalk main window rejects clipping; leaving the ad slot visible");
+                self.unclip();
+            }
+        }
+    }
+
+    fn unclip(&mut self) {
+        let Some(slot) = self.clipped.take() else {
+            return;
+        };
+        self.frame = None;
+        let _dpi = PhysicalPixels::enter();
+        at_normal_size(self.main, || {
+            set_region(self.main, None);
+            if let Some(mut client) = window_rect(self.main) {
+                client.bottom -= slot;
+                let window = frame::expand(client, frame::margins(window_dpi(self.main)));
+                set_style(self.main, get_style(self.main) as u32 | FRAME_STYLE, window);
+            }
+        });
+        forget_grown_height();
+    }
+}
+
+fn remove_frame(main: HWND, slot: i32) {
+    let Some(mut client) = client_rect_on_screen(main) else {
+        return;
+    };
+    // KakaoTalk restores its last size on launch, which is already grown if it
+    // was closed while clipped.
+    if grown_height().is_none_or(|h| (h - (client.bottom - client.top)).abs() > 2) {
+        client.bottom += slot;
+    }
+    // Shrinking to the client area keeps the size KakaoTalk persists.
+    set_style(main, get_style(main) as u32 & !FRAME_STYLE, client);
+}
+
+/// Runs `change` on the restored window so that it survives un-maximizing.
+fn at_normal_size(main: HWND, change: impl FnOnce()) {
+    let zoomed = is_zoomed(main);
+    if zoomed {
+        // SAFETY: `main` is the verified KakaoTalk main window.
+        let _ = unsafe { ShowWindow(main, SW_RESTORE) };
+    }
+    change();
+    if zoomed {
+        // SAFETY: As above.
+        let _ = unsafe { ShowWindow(main, SW_MAXIMIZE) };
+    }
+}
+
+fn grown_height_path() -> PathBuf {
+    config_dir().join("kakaotalk_height")
+}
+
+fn grown_height() -> Option<i32> {
+    std::fs::read_to_string(grown_height_path())
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+fn save_grown_height(height: i32) {
+    if grown_height() != Some(height)
+        && let Err(e) = std::fs::write(grown_height_path(), height.to_string())
+    {
+        warn!("failed to save the KakaoTalk window height: {e}");
+    }
+}
+
+fn forget_grown_height() {
+    let _ = std::fs::remove_file(grown_height_path());
+}
+
+fn is_zoomed(hwnd: HWND) -> bool {
+    // SAFETY: IsZoomed accepts any HWND value.
+    unsafe { IsZoomed(hwnd) }.as_bool()
+}
+
+fn window_dpi(hwnd: HWND) -> u32 {
+    // SAFETY: GetDpiForWindow accepts any HWND value.
+    unsafe { GetDpiForWindow(hwnd) }
+}
+
+fn find_banner(main: HWND, pid: u32) -> Option<HWND> {
+    let main_rect = window_rect(main)?;
+    enum_related_process_windows(main, pid)
+        .into_iter()
+        .find(|hwnd| {
+            is_window_visible(*hwnd)
+                && (get_style(*hwnd) as u32) & WS_POPUP.0 != 0
+                // GetParent returns the owner for popup windows.
+                && parent_hwnd(*hwnd) == Some(main)
+                && is_qt_window_class(&class_name(*hwnd))
+                && window_rect(*hwnd).is_some_and(|rect| is_bottom_banner_rect(&main_rect, &rect))
+                && has_chrome_descendant(*hwnd)
+        })
+}
+
+/// Returns the height of the ad slot below the main window's content in physical
+/// px, or `None` when there is no slot.
+fn find_slot(main: HWND) -> windows::core::Result<Option<i32>> {
+    static MTA: OnceLock<bool> = OnceLock::new();
+    // SAFETY: Keeps an MTA alive for the process so that worker threads can use
+    // COM without initializing it themselves. The cookie is never released.
+    MTA.get_or_init(|| unsafe { CoIncrementMTAUsage() }.is_ok());
+
+    let _dpi = PhysicalPixels::enter();
+    // SAFETY: Plain COM calls on interfaces owned by this function. `main` may
+    // be any HWND value; a dead window yields an error.
+    let (window, content) = unsafe {
+        let uia: IUIAutomation2 = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+        uia.SetConnectionTimeout(UIA_TIMEOUT_MS)?;
+        uia.SetTransactionTimeout(UIA_TIMEOUT_MS)?;
+        let cache = uia.CreateCacheRequest()?;
+        cache.AddProperty(UIA_ClassNamePropertyId)?;
+        cache.AddProperty(UIA_BoundingRectanglePropertyId)?;
+
+        let root = uia.ElementFromHandleBuildCache(main, &cache)?;
+        let children =
+            root.FindAllBuildCache(TreeScope_Children, &uia.CreateTrueCondition()?, &cache)?;
+        let mut content = None;
+        for i in 0..children.Length()? {
+            let child = children.GetElement(i)?;
+            // QML appends a build-specific suffix, e.g. `StackView_QMLTYPE_326`.
+            if child
+                .CachedClassName()?
+                .to_string()
+                .starts_with("StackView")
+            {
+                content = Some(child.CachedBoundingRectangle()?);
+                break;
+            }
+        }
+        (root.CachedBoundingRectangle()?, content)
+    };
+
+    // Both rects come from Qt; the real window size can be ahead of its layout.
+    Ok(content
+        .filter(|content| is_slot(&window, content, window_dpi(main)))
+        .map(|content| window.bottom - content.bottom))
+}
+
+fn is_slot(window: &RECT, content: &RECT, dpi: u32) -> bool {
+    let height = (window.bottom - content.bottom) as f32 * 96.0 / dpi.max(96) as f32;
+    content.bottom > content.top && (height - SLOT_HEIGHT).abs() <= SLOT_HEIGHT_TOLERANCE
+}
+
+#[derive(Debug, PartialEq)]
+enum Region {
+    None,
+    Box(RECT),
+}
+
+fn region_box(hwnd: HWND) -> Region {
+    let mut rect = RECT::default();
+    // SAFETY: `rect` is a live stack RECT; the call accepts any HWND value.
+    match unsafe { GetWindowRgnBox(hwnd, &mut rect) } {
+        RGN_ERROR => Region::None,
+        _ => Region::Box(rect),
+    }
+}
+
+/// Keeps the top-left `(width, height)` of the window with rounded corners.
+/// `None` removes the region, making the whole window visible again.
+fn set_region(hwnd: HWND, clip: Option<(i32, i32, i32)>) {
+    // SAFETY: CreateRoundRectRgn takes plain coordinates and returns an owned region.
+    // The rounded region excludes one more pixel at the far edges.
+    let region = clip.map(|(width, height, radius)| unsafe {
+        CreateRoundRectRgn(0, 0, width + 1, height + 1, 2 * radius, 2 * radius)
+    });
+    // SAFETY: `region` is a region we own or None. On success the system takes
+    // ownership of it.
+    if unsafe { SetWindowRgn(hwnd, region, true) } == 0
+        && let Some(region) = region
+    {
+        // SAFETY: SetWindowRgn failed, so we still own `region`.
+        let _ = unsafe { DeleteObject(region.into()) };
+    }
+}
+
+fn client_rect_on_screen(hwnd: HWND) -> Option<RECT> {
+    let mut client = RECT::default();
+    let mut origin = POINT::default();
+    // SAFETY: Both out pointers are live stack values; an invalid HWND fails.
+    unsafe {
+        GetClientRect(hwnd, &mut client).ok()?;
+        ClientToScreen(hwnd, &mut origin).ok().ok()?;
+    }
+    Some(RECT {
+        left: origin.x,
+        top: origin.y,
+        right: origin.x + client.right,
+        bottom: origin.y + client.bottom,
+    })
+}
+
+fn set_style(hwnd: HWND, style: u32, rect: RECT) {
+    // The grown window may be taller than the screen, which the default
+    // WM_WINDOWPOSCHANGING handling would clamp; SWP_NOSENDCHANGING skips it.
+    // SAFETY: `hwnd` is the verified KakaoTalk main window. SetWindowPos with
+    // SWP_FRAMECHANGED is the documented way to commit a style change.
+    unsafe {
+        SetWindowLongW(hwnd, GWL_STYLE, style as i32);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            SWP_NOZORDER
+                | SWP_NOOWNERZORDER
+                | SWP_NOACTIVATE
+                | SWP_FRAMECHANGED
+                | SWP_NOSENDCHANGING,
+        );
+    }
+}
+
+/// Runs the current thread in per-monitor DPI awareness until dropped. The
+/// process itself is DPI-unaware and sees virtualized coordinates.
+struct PhysicalPixels(DPI_AWARENESS_CONTEXT);
+
+impl PhysicalPixels {
+    fn enter() -> Self {
+        // SAFETY: The argument is a predefined awareness context.
+        Self(unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) })
+    }
+}
+
+impl Drop for PhysicalPixels {
+    fn drop(&mut self) {
+        // SAFETY: Restores the context returned by the matching call in `enter`.
+        unsafe { SetThreadDpiAwarenessContext(self.0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn slot_matches_observed_layout_only() {
+        // Observed at 150% scaling.
+        let window = rect(3153, 212, 3753, 1653);
+        let content = rect(3153, 212, 3753, 1501);
+
+        assert!(is_slot(&window, &content, 144));
+        // Content filling the window leaves no slot.
+        assert!(!is_slot(&window, &window, 144));
+        // The same pixel gap is not the ad slot at another scale.
+        assert!(!is_slot(&window, &content, 96));
+        assert!(!is_slot(&window, &rect(3153, 1501, 3753, 1501), 144));
+    }
+
+    #[test]
+    fn matches_only_versioned_qt_top_level_classes() {
+        assert!(is_qt_window_class("Qt6103QWindowIcon"));
+        assert!(!is_qt_window_class("Qt6103TrayIconMessageWindowClass"));
+        assert!(!is_qt_window_class("EVA_Window"));
+    }
+
+    /// Needs KakaoTalkUI.exe running with its main window and an ad visible.
+    /// Holds the clipped layout for 8 seconds, or `CLEANKAKAO_HOLD_SECS`; the
+    /// final size check assumes that the window is left alone. Run with:
+    ///     cargo test -- --ignored --nocapture qt_ads_live
+    #[test]
+    #[ignore]
+    fn qt_ads_live() {
+        let main = super::super::find_kakaotalk_window().expect("KakaoTalk is not running");
+        let physical = || {
+            let _dpi = PhysicalPixels::enter();
+            (window_rect(main), client_rect_on_screen(main))
+        };
+        let before = physical();
+        let slot = find_slot(main).unwrap();
+        let mut ads = QtAds::find(main, window_pid(main)).expect("no Qt ad found");
+
+        ads.apply();
+        let during = physical();
+        println!(
+            "before {before:?}\nduring {during:?}\nbanner {:?}",
+            ads.banner
+        );
+        let clipped = ads.clipped.is_some() && ads.region_failures == 0;
+
+        let started = Instant::now();
+        let hold = std::env::var("CLEANKAKAO_HOLD_SECS")
+            .ok()
+            .and_then(|secs| secs.parse().ok())
+            .unwrap_or(8);
+        while started.elapsed() < Duration::from_secs(hold) {
+            ads.apply();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        ads.restore();
+        assert!(clipped, "the clip region did not stick");
+        let height = |r: Option<RECT>| r.map(|r| r.bottom - r.top);
+        assert_eq!(
+            height(during.1),
+            height(before.1).zip(slot).map(|(h, s)| h + s)
+        );
+        assert_eq!(physical(), before);
+        assert_eq!(region_box(main), Region::None);
+    }
+}

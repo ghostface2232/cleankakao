@@ -23,6 +23,12 @@ pub fn window_text(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..len.min(buf.len())])
 }
 
+/// Qt embeds its version in the class name (e.g. `Qt6103QWindowIcon`), so match
+/// only the parts that survive KakaoTalk updates.
+pub fn is_qt_window_class(class: &str) -> bool {
+    class.starts_with("Qt") && class.ends_with("QWindowIcon")
+}
+
 pub fn is_window_visible(hwnd: HWND) -> bool {
     // SAFETY: IsWindowVisible accepts any HWND value.
     unsafe { IsWindowVisible(hwnd) }.as_bool()

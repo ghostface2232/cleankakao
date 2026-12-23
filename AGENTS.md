@@ -8,7 +8,7 @@ Walks the KakaoTalk window hierarchy via the Win32 API, identifies ad child wind
 
 ## Data Flow
 1. On launch, load config from `%LocalAppData%\cleankakao\config.toml` (fall back to defaults if missing).
-2. `process_watcher` periodically polls for the `KakaoTalk.exe` process.
+2. `process_watcher` periodically polls for the `KakaoTalk.exe` or `KakaoTalkUI.exe` process.
 3. When KakaoTalk is detected and its main HWND is ready, `adblocker` scans the window hierarchy and hides ad surfaces.
 4. `window_events` installs out-of-context WinEvent hooks for the KakaoTalk PID and triggers short reapply bursts after foreground, restore, create/show, and location-change events.
 5. A periodic fallback worker reapplies blocking while KakaoTalk is running.
@@ -27,13 +27,15 @@ Walks the KakaoTalk window hierarchy via the Win32 API, identifies ad child wind
 ## Project Layout
 - `src/main.rs` — entry point, tray + event loop, `#![windows_subsystem = "windows"]` so release builds have no console.
 - `src/adblocker.rs` — ad-window detection and hide/resize logic.
+- `src/adblocker/qt.rs` — ad slot detection and clipping for the Qt client.
+- `src/adblocker/qt/frame.rs` — frame window that draws the border and shadow of the clipped main window.
 - `src/process_watcher.rs` — KakaoTalk process discovery and lifecycle tracking.
 - `src/window_events.rs` — WinEvent hook worker for restore/show/create/location-change reapply triggers.
 - `src/config.rs` — TOML config load/save (defaults + user overrides).
 - `src/tray.rs` — `tray-icon` + `muda` wiring, tray events.
 - `src/ico.rs` — picks the best-fit image from embedded `.ico` bytes for the tray and window/taskbar icons.
 - `src/win32.rs` — shared Win32 helpers (`class_name`, `window_text`).
-- `src/constants.rs` — shared constants (e.g. `KAKAOTALK_EXE`).
+- `src/constants.rs` — shared constants (e.g. KakaoTalk executable names).
 - `src/ui/` — iced settings window.
   - `settings.rs` — window state + `Message` enum.
   - `theme.rs` — custom WinUI3-style theme.
@@ -58,7 +60,10 @@ Walks the KakaoTalk window hierarchy via the Win32 API, identifies ad child wind
 ## KakaoTalk Window Structure
 - Main window title: "카카오톡" / "KakaoTalk" / "カカオトーク" (match all three for locale coverage).
 - Relevant classes: `EVA_ChildWindow`, `EVA_Window`, `EVA_Window_Dblclk`, Chrome render/widget surfaces, and `Chrome Legacy Window`.
-- Ad-area handling principle: hide ad windows with `ShowWindow(SW_HIDE)`, then expand known main content panes with `SetWindowPos`.
+- Qt client (`KakaoTalkUI.exe`, installed as a separate app): every window is `Qt<version>QWindowIcon`. The main view is a single HWND with no child panes, and the ad slot does not collapse. Ads come in two forms: painted into the main window with no HWND of their own, or a top-level WebView2 window owned by the main window.
+- Qt client handling (`adblocker/qt.rs`): find the slot from the UI Automation tree (gap below the `StackView*` content), hide the WebView2 window, grow the main window by the slot height, and clip that height off with `SetWindowRgn`. Goal: the visible window keeps the size and look of an unmodified one. The main window loses `WS_CAPTION | WS_THICKFRAME` because DWM would draw the shadow at the unclipped size; `qt/frame.rs` supplies border, shadow, corners, and resize borders at the visible size. The grown height is stored in `kakaotalk_height`, since KakaoTalk reopens at its last size.
+- Never toggle `DWMWA_NCRENDERING_POLICY` on the Qt main window: it then rejects regions until KakaoTalk restarts.
+- Ad-area handling principle (legacy client): hide ad windows with `ShowWindow(SW_HIDE)`, then expand known main content panes with `SetWindowPos`.
 
 ## Icon & UI
 - Tray icon switches between `icon_active.ico` and `icon_inactive.ico` based on the blocking toggle.

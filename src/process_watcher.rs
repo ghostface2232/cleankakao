@@ -1,7 +1,7 @@
 // KakaoTalk process discovery and lifecycle watching.
 
 use crate::config::Config;
-use crate::constants::KAKAOTALK_EXE;
+use crate::constants::is_kakaotalk_exe;
 use log::{debug, info, warn};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -192,7 +192,7 @@ fn sleep_while_running(duration: Duration, app_running: &AtomicBool) -> bool {
     }
 }
 
-/// Locate the KakaoTalk.exe PID via a Toolhelp32 process snapshot. Returns
+/// Locate the KakaoTalk PID via a Toolhelp32 process snapshot. Returns
 /// `None` when KakaoTalk is not running or the snapshot call fails.
 pub fn find_kakaotalk_process() -> Option<u32> {
     // SAFETY: `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)` is documented
@@ -221,7 +221,7 @@ pub fn find_kakaotalk_process() -> Option<u32> {
     // block. `entry` is fully initialised with the correct `dwSize`.
     if unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok() {
         loop {
-            if exe_name_matches(&entry.szExeFile, KAKAOTALK_EXE) {
+            if is_kakaotalk_exe_name(&entry.szExeFile) {
                 found = Some(entry.th32ProcessID);
                 break;
             }
@@ -242,10 +242,9 @@ pub fn find_kakaotalk_process() -> Option<u32> {
     found
 }
 
-fn exe_name_matches(buf: &[u16], target: &str) -> bool {
+fn is_kakaotalk_exe_name(buf: &[u16]) -> bool {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    let name = String::from_utf16_lossy(&buf[..len]);
-    name.eq_ignore_ascii_case(target)
+    is_kakaotalk_exe(&String::from_utf16_lossy(&buf[..len]))
 }
 
 /// Find the KakaoTalk main window by one of its localised titles and confirm
@@ -291,7 +290,7 @@ mod tests {
     fn find_kakaotalk_process_live() {
         let pid = find_kakaotalk_process();
         println!("find_kakaotalk_process() = {pid:?}");
-        let pid = pid.expect("KakaoTalk.exe not found — is it running?");
+        let pid = pid.expect("KakaoTalk process not found — is it running?");
 
         let hwnd = find_kakaotalk_main_hwnd(pid);
         println!("find_kakaotalk_main_hwnd({pid}) = {hwnd:?}");
