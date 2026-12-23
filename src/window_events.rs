@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::adblocker::AdBlocker;
-use crate::win32::{class_name, window_text};
+use crate::win32::{class_name, is_qt_window_class, window_text};
 
 const EVENT_LOOP_WAIT: Duration = Duration::from_millis(50);
 const PID_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
@@ -250,6 +250,7 @@ fn is_relevant_kakaotalk_window(hwnd: HWND) -> bool {
     ) || class.starts_with("Chrome_RenderWidgetHost")
         || class.starts_with("Chrome_WidgetWin")
         || class == "Chrome Legacy Window"
+        || is_qt_window_class(&class)
     {
         return true;
     }
