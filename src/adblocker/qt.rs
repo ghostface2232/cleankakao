@@ -12,6 +12,7 @@
 
 mod frame;
 
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -27,8 +28,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation8, IUIAutomation2, TreeScope_Children, UIA_BoundingRectanglePropertyId,
-    UIA_ClassNamePropertyId,
+    CUIAutomation8, IUIAutomation2, TreeScope_Children, TreeScope_Subtree,
+    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
@@ -43,7 +44,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::{
     enum_related_process_windows, get_style, has_chrome_descendant, is_bottom_banner_rect,
-    is_iconic, is_kakaotalk_process, monitor_work_area, parent_hwnd, window_pid, window_rect,
+    is_corner_anchored, is_iconic, is_kakaotalk_process, is_rich_pop_content_rect,
+    monitor_work_area, parent_hwnd, window_pid, window_rect,
 };
 use crate::config::config_dir;
 use crate::win32::{class_name, is_qt_window_class, is_window_visible};
@@ -53,6 +55,10 @@ const SLOT_HEIGHT: f32 = 100.0;
 const SLOT_HEIGHT_TOLERANCE: f32 = 3.0;
 // A hung KakaoTalk must not stall the worker threads for UIA's default 20 s.
 const UIA_TIMEOUT_MS: u32 = 500;
+
+/// Logical px. The reported 300 px card may have been captured at up to 150%
+/// scaling. Context menus are narrower and can share its aspect ratio.
+const RICH_POP_WIDTHS: RangeInclusive<i32> = 180..=400;
 
 /// DWM draws a border and shadow around the unclipped window as long as it has
 /// either style. `FrameWindow` replaces them at the visible size.
@@ -342,21 +348,73 @@ fn find_banner(main: HWND, pid: u32) -> Option<HWND> {
         })
 }
 
-/// Returns the height of the ad slot below the main window's content in physical
-/// px, or `None` when there is no slot.
-fn find_slot(main: HWND) -> windows::core::Result<Option<i32>> {
+/// The client ships a `richpop` ad module, but its window has not been observed
+/// yet. Expect the card of the legacy client, or web content or an element named
+/// after the module at any other size.
+pub(super) fn is_popup_ad(hwnd: HWND, rect: &RECT) -> bool {
+    if get_style(hwnd) as u32 & FRAME_STYLE != 0
+        || !monitor_work_area(hwnd).is_some_and(|work| is_corner_anchored(&work, rect))
+    {
+        return false;
+    }
+    let is_ad = is_rich_pop_card(rect)
+        || has_chrome_descendant(hwnd)
+        || has_element_class(hwnd, "richpop").unwrap_or(false);
+    debug!("Qt corner window {:?} {rect:?}: ad={is_ad}", hwnd.0);
+    is_ad
+}
+
+fn is_rich_pop_card(rect: &RECT) -> bool {
+    RICH_POP_WIDTHS.contains(&(rect.right - rect.left)) && is_rich_pop_content_rect(rect, rect)
+}
+
+/// Whether a UI Automation class name in the window contains `name`, which must
+/// be lowercase.
+fn has_element_class(hwnd: HWND, name: &str) -> windows::core::Result<bool> {
+    // SAFETY: Plain COM calls on interfaces owned by this function. `hwnd` may
+    // be any HWND value; a dead window yields an error.
+    unsafe {
+        let uia = ui_automation()?;
+        let cache = uia.CreateCacheRequest()?;
+        cache.AddProperty(UIA_ClassNamePropertyId)?;
+        let elements = uia.ElementFromHandle(hwnd)?.FindAllBuildCache(
+            TreeScope_Subtree,
+            &uia.CreateTrueCondition()?,
+            &cache,
+        )?;
+        for i in 0..elements.Length()? {
+            let class = elements.GetElement(i)?.CachedClassName()?.to_string();
+            if class.to_lowercase().contains(name) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn ui_automation() -> windows::core::Result<IUIAutomation2> {
     static MTA: OnceLock<bool> = OnceLock::new();
     // SAFETY: Keeps an MTA alive for the process so that worker threads can use
     // COM without initializing it themselves. The cookie is never released.
     MTA.get_or_init(|| unsafe { CoIncrementMTAUsage() }.is_ok());
 
+    // SAFETY: Plain COM calls on an interface owned by this function.
+    unsafe {
+        let uia: IUIAutomation2 = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+        uia.SetConnectionTimeout(UIA_TIMEOUT_MS)?;
+        uia.SetTransactionTimeout(UIA_TIMEOUT_MS)?;
+        Ok(uia)
+    }
+}
+
+/// Returns the height of the ad slot below the main window's content in physical
+/// px, or `None` when there is no slot.
+fn find_slot(main: HWND) -> windows::core::Result<Option<i32>> {
     let _dpi = PhysicalPixels::enter();
     // SAFETY: Plain COM calls on interfaces owned by this function. `main` may
     // be any HWND value; a dead window yields an error.
     let (window, content) = unsafe {
-        let uia: IUIAutomation2 = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
-        uia.SetConnectionTimeout(UIA_TIMEOUT_MS)?;
-        uia.SetTransactionTimeout(UIA_TIMEOUT_MS)?;
+        let uia = ui_automation()?;
         let cache = uia.CreateCacheRequest()?;
         cache.AddProperty(UIA_ClassNamePropertyId)?;
         cache.AddProperty(UIA_BoundingRectanglePropertyId)?;
@@ -522,10 +580,166 @@ mod tests {
     }
 
     #[test]
+    fn rich_pop_card_excludes_alerts_and_menus() {
+        assert!(is_rich_pop_card(&rect(0, 0, 300, 189)));
+        assert!(is_rich_pop_card(&rect(0, 0, 200, 126)));
+        assert!(!is_rich_pop_card(&rect(0, 0, 300, 90)));
+        assert!(!is_rich_pop_card(&rect(0, 0, 132, 82)));
+        assert!(!is_rich_pop_card(&rect(0, 0, 800, 500)));
+    }
+
+    #[test]
     fn matches_only_versioned_qt_top_level_classes() {
         assert!(is_qt_window_class("Qt6103QWindowIcon"));
+        assert!(is_qt_window_class("Qt6103QWindowToolTipSaveBits"));
         assert!(!is_qt_window_class("Qt6103TrayIconMessageWindowClass"));
         assert!(!is_qt_window_class("EVA_Window"));
+    }
+
+    /// Runs the popup detector against fake Qt windows of this process, which
+    /// briefly appear on screen. Run with:
+    ///     cargo test -- --ignored --nocapture qt_popup_fake_windows
+    #[test]
+    #[ignore]
+    fn qt_popup_fake_windows() {
+        use std::sync::mpsc;
+        use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG,
+            PostThreadMessageW, RegisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_QUIT, WNDCLASSW,
+            WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_VISIBLE,
+        };
+        use windows::core::{PCWSTR, w};
+
+        unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            // SAFETY: Forwards the unmodified message to the default handler.
+            unsafe { DefWindowProcW(h, m, w, l) }
+        }
+
+        const QT: PCWSTR = w!("Qt6103QWindowToolSaveBits");
+        const RICH_POP: PCWSTR = w!("RichPopView_QMLTYPE_1");
+        const PLAIN: PCWSTR = w!("MessageAlert_QMLTYPE_1");
+        const WEB: (PCWSTR, PCWSTR) = (PLAIN, w!("Chrome Legacy Window"));
+        const NAMED: (PCWSTR, PCWSTR) = (RICH_POP, w!(""));
+        const PLAIN_VIEW: (PCWSTR, PCWSTR) = (PLAIN, w!(""));
+        for class in [QT, RICH_POP, PLAIN] {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(wndproc),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            // SAFETY: `wc` is fully initialized and `class` is a static literal.
+            assert_ne!(unsafe { RegisterClassW(&wc) }, 0);
+        }
+
+        let work = monitor_work_area(HWND::default()).unwrap();
+        let corner = |w, h| {
+            let (right, bottom) = (work.right - 10, work.bottom - 10);
+            rect(right - w, bottom - h, right, bottom)
+        };
+        let (card, square) = (corner(300, 189), corner(300, 300));
+        let (alert, menu) = (corner(300, 90), corner(132, 82));
+        let elsewhere = rect(200, 200, 500, 389);
+        let framed = WINDOW_STYLE(FRAME_STYLE);
+        let bare = WINDOW_STYLE(0);
+        let cases = [
+            ("card in the corner", PLAIN_VIEW, card, bare, true),
+            ("web content in the corner", WEB, square, bare, true),
+            ("rich pop element in the corner", NAMED, square, bare, true),
+            (
+                "message alert in the corner",
+                PLAIN_VIEW,
+                alert,
+                bare,
+                false,
+            ),
+            ("menu in the corner", PLAIN_VIEW, menu, bare, false),
+            (
+                "unknown window in the corner",
+                PLAIN_VIEW,
+                square,
+                bare,
+                false,
+            ),
+            ("framed window in the corner", WEB, card, framed, false),
+            ("card elsewhere", PLAIN_VIEW, elsewhere, bare, false),
+            ("web content elsewhere", WEB, elsewhere, bare, false),
+        ];
+
+        struct Content((PCWSTR, PCWSTR));
+        // SAFETY: Only holds pointers to static strings.
+        unsafe impl Send for Content {}
+
+        for (name, content, frame, style, expected) in cases {
+            let content = Content(content);
+            let (send, receive) = mpsc::channel();
+            // UI Automation needs the windows to belong to a pumping thread.
+            let owner = std::thread::spawn(move || {
+                let Content((class, title)) = { content };
+                let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
+                // SAFETY: Classes are registered above, strings are static, and
+                // the windows die with this thread.
+                unsafe {
+                    let top = CreateWindowExW(
+                        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                        QT,
+                        w!("KakaoTalkUI"),
+                        WS_POPUP | WS_VISIBLE | style,
+                        frame.left,
+                        frame.top,
+                        width,
+                        height,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE::default(),
+                        class,
+                        title,
+                        WS_CHILD | WS_VISIBLE,
+                        0,
+                        0,
+                        width,
+                        height,
+                        Some(top),
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                    send.send((top.0 as isize, GetCurrentThreadId())).unwrap();
+                    let mut msg = MSG::default();
+                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                        DispatchMessageW(&msg);
+                    }
+                }
+            });
+            let (top, thread) = receive.recv().unwrap();
+            let started = Instant::now();
+            let found = super::super::find_popup_ads(None, std::process::id())
+                .iter()
+                .any(|ad| ad.hwnd().0 as isize == top);
+            println!("{name}: ad={found} in {:?}", started.elapsed());
+            // SAFETY: Posts to the live thread that owns the windows.
+            unsafe { PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0)) }.unwrap();
+            owner.join().unwrap();
+            assert_eq!(found, expected, "{name}");
+        }
+    }
+
+    /// The class search must work on real Qt elements, not only on child HWNDs.
+    /// Needs the main window. Run with:
+    ///     cargo test -- --ignored --nocapture qt_element_class_live
+    #[test]
+    #[ignore]
+    fn qt_element_class_live() {
+        let main = super::super::find_kakaotalk_window().expect("KakaoTalk is not running");
+        assert_eq!(has_element_class(main, "stackview"), Ok(true));
+        assert_eq!(has_element_class(main, "richpop"), Ok(false));
     }
 
     /// Quitting while KakaoTalk is minimized or in the tray must not leave it

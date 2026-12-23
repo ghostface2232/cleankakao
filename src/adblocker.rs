@@ -36,7 +36,7 @@ use windows::core::{BOOL, PCWSTR, PWSTR, w};
 use crate::config::Config;
 use crate::constants::is_kakaotalk_exe;
 use crate::process_watcher::find_kakaotalk_main_hwnd;
-use crate::win32::{class_name, is_window_visible, window_text};
+use crate::win32::{class_name, is_qt_window_class, is_window_visible, window_text};
 use qt::QtAds;
 
 // The bottom ad strip is covered by shrinking the main-view height by 31 px;
@@ -674,7 +674,7 @@ unsafe extern "system" fn collect_popup(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let parent = parent_hwnd(hwnd);
     let owned_by_main = parent.is_some() && parent == ctx.main;
     if owned_by_main
-        && class == "EVA_Window_Dblclk"
+        && (class == "EVA_Window_Dblclk" || is_qt_window_class(&class))
         && ctx
             .main_rect
             .as_ref()
@@ -689,7 +689,8 @@ unsafe extern "system" fn collect_popup(hwnd: HWND, lparam: LPARAM) -> BOOL {
         _ => false,
     };
     let is_ad = (is_kakaotalk_ad_popup_shape && has_chrome_descendant(hwnd))
-        || is_corner_rich_popup(hwnd, &class, &title, &rect);
+        || is_corner_rich_popup(hwnd, &class, &title, &rect)
+        || (is_qt_window_class(&class) && qt::is_popup_ad(hwnd, &rect));
     if !is_ad {
         return BOOL(1);
     }
