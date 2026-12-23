@@ -35,14 +35,15 @@ use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_STYLE, GetClientRect, IsZoomed, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOWNA,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOZORDER,
-    SetWindowLongW, SetWindowPos, ShowWindow, WS_CAPTION, WS_POPUP, WS_THICKFRAME,
+    GWL_STYLE, GetClientRect, GetWindowPlacement, IsZoomed, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
+    SW_SHOWMINNOACTIVE, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+    SWP_NOSENDCHANGING, SWP_NOZORDER, SetWindowLongW, SetWindowPlacement, SetWindowPos, ShowWindow,
+    WINDOWPLACEMENT, WS_CAPTION, WS_POPUP, WS_THICKFRAME,
 };
 
 use super::{
     enum_related_process_windows, get_style, has_chrome_descendant, is_bottom_banner_rect,
-    is_kakaotalk_process, monitor_work_area, parent_hwnd, window_pid, window_rect,
+    is_iconic, is_kakaotalk_process, monitor_work_area, parent_hwnd, window_pid, window_rect,
 };
 use crate::config::config_dir;
 use crate::win32::{class_name, is_qt_window_class, is_window_visible};
@@ -68,7 +69,7 @@ const MAX_REGION_FAILURES: u32 = 20;
 static REGION_LOCK: Mutex<()> = Mutex::new(());
 
 pub(super) struct QtAds {
-    pub(super) main: HWND,
+    main: HWND,
     pid: u32,
     /// The WebView2 banner window we hid, if any.
     banner: Option<HWND>,
@@ -130,13 +131,17 @@ impl QtAds {
         }
     }
 
-    /// The main window must be visible: showing the owned banner under a hidden
-    /// main window would leave it floating on the desktop.
-    pub(super) fn restore(mut self) {
+    /// Returns whether nothing is left to restore. The window layout is always
+    /// restored at once, since CleanKakao may be about to exit. The banner has
+    /// to wait for a visible main window; it would float on the desktop.
+    pub(super) fn restore(&mut self) -> bool {
         if !self.is_live() || !is_kakaotalk_process(self.pid) {
-            return;
+            return true;
         }
         self.unclip();
+        if self.banner.is_some() && (is_iconic(self.main) || !is_window_visible(self.main)) {
+            return false;
+        }
         if let Some(banner) = self
             .banner
             .filter(|hwnd| window_pid(*hwnd) == self.pid && parent_hwnd(*hwnd) == Some(self.main))
@@ -144,6 +149,7 @@ impl QtAds {
             // SAFETY: `banner` belongs to the verified KakaoTalk PID.
             let _ = unsafe { ShowWindow(banner, SW_SHOWNA) };
         }
+        true
     }
 
     fn clip(&mut self, slot: i32) {
@@ -218,15 +224,25 @@ impl QtAds {
         };
         self.frame = None;
         let _dpi = PhysicalPixels::enter();
-        at_normal_size(self.main, || {
-            set_region(self.main, None);
-            set_corners(self.main, DWMWCP_ROUND);
-            if let Some(mut client) = window_rect(self.main) {
-                client.bottom -= slot;
-                let window = frame::expand(client, frame::margins(window_dpi(self.main)));
-                set_style(self.main, get_style(self.main) as u32 | FRAME_STYLE, window);
-            }
-        });
+        set_region(self.main, None);
+        set_corners(self.main, DWMWCP_ROUND);
+        let margins = frame::margins(window_dpi(self.main));
+        let original = |mut client: RECT| {
+            client.bottom -= slot;
+            frame::expand(client, margins)
+        };
+        let style = get_style(self.main) as u32 | FRAME_STYLE;
+        let hidden = !is_window_visible(self.main);
+        if is_iconic(self.main) || (hidden && is_zoomed(self.main)) {
+            // The current rect is not the one the window returns to.
+            set_normal_rect(self.main, style, hidden, original);
+        } else {
+            at_normal_size(self.main, || {
+                if let Some(client) = window_rect(self.main) {
+                    set_style(self.main, style, original(client));
+                }
+            });
+        }
         forget_grown_height();
     }
 }
@@ -255,6 +271,25 @@ fn at_normal_size(main: HWND, change: impl FnOnce()) {
     if zoomed {
         // SAFETY: As above.
         let _ = unsafe { ShowWindow(main, SW_MAXIMIZE) };
+    }
+}
+
+/// Changes the style and restored rect of a window without showing it.
+fn set_normal_rect(hwnd: HWND, style: u32, hidden: bool, change: impl FnOnce(RECT) -> RECT) {
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `hwnd` is the verified KakaoTalk main window and `placement` is
+    // live with its length set.
+    unsafe {
+        SetWindowLongW(hwnd, GWL_STYLE, style as i32);
+        if GetWindowPlacement(hwnd, &mut placement).is_ok() {
+            placement.rcNormalPosition = change(placement.rcNormalPosition);
+            let show = if hidden { SW_HIDE } else { SW_SHOWMINNOACTIVE };
+            placement.showCmd = show.0 as u32;
+            let _ = SetWindowPlacement(hwnd, &placement);
+        }
     }
 }
 
@@ -491,6 +526,47 @@ mod tests {
         assert!(is_qt_window_class("Qt6103QWindowIcon"));
         assert!(!is_qt_window_class("Qt6103TrayIconMessageWindowClass"));
         assert!(!is_qt_window_class("EVA_Window"));
+    }
+
+    /// Quitting while KakaoTalk is minimized or in the tray must not leave it
+    /// clipped. Needs the main window and an ad visible. Run with:
+    ///     cargo test -- --ignored --nocapture qt_restore_while_hidden_live
+    #[test]
+    #[ignore]
+    fn qt_restore_while_hidden_live() {
+        let pause = || std::thread::sleep(Duration::from_millis(800));
+        let main = super::super::find_kakaotalk_window().expect("KakaoTalk is not running");
+        let _dpi = PhysicalPixels::enter();
+        let before = window_rect(main);
+
+        for hide in [SW_SHOWMINNOACTIVE, SW_HIDE] {
+            let mut ads = QtAds::find(main, window_pid(main)).expect("no Qt ad found");
+            ads.apply();
+            assert_ne!(region_box(main), Region::None);
+            // SAFETY: `main` is the live KakaoTalk main window.
+            let _ = unsafe { ShowWindow(main, hide) };
+            pause();
+
+            let finished = ads.restore();
+            assert_eq!(finished, ads.banner.is_none());
+            assert!(is_iconic(main) || !is_window_visible(main));
+            assert!(ads.banner.is_none_or(|banner| !is_window_visible(banner)));
+            assert_eq!(get_style(main) as u32 & FRAME_STYLE, FRAME_STYLE);
+            assert_eq!(region_box(main), Region::None);
+
+            let show = if hide == SW_HIDE {
+                SW_SHOWNA
+            } else {
+                SW_RESTORE
+            };
+            // SAFETY: As above.
+            let _ = unsafe { ShowWindow(main, show) };
+            pause();
+            println!("{hide:?}: {before:?} -> {:?}", window_rect(main));
+            assert_eq!(window_rect(main), before);
+            assert!(ads.restore());
+            pause();
+        }
     }
 
     /// Needs KakaoTalkUI.exe running with its main window and an ad visible.

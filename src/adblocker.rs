@@ -173,8 +173,8 @@ impl AdBlocker {
                 self.remove_ad(&ad, pid);
             }
             self.sync_qt_ads(main, pid);
-        } else if let Some(ads) = self.qt_ads.take() {
-            ads.restore();
+        } else {
+            self.restore_qt_ads();
         }
 
         if cfg.ad_block_popup
@@ -189,9 +189,7 @@ impl AdBlocker {
     }
 
     fn sync_qt_ads(&mut self, main: HWND, pid: u32) {
-        if let Some(ads) = self.qt_ads.take_if(|ads| !ads.is_live()) {
-            ads.restore();
-        }
+        self.qt_ads.take_if(|ads| !ads.is_live());
         if self.qt_ads.is_none() {
             self.qt_ads = QtAds::find(main, pid);
         }
@@ -200,13 +198,14 @@ impl AdBlocker {
         }
     }
 
-    pub fn restore_all(&mut self) {
-        if let Some(ads) = self
-            .qt_ads
-            .take_if(|ads| !ads.is_live() || (!is_iconic(ads.main) && is_window_visible(ads.main)))
-        {
-            ads.restore();
+    fn restore_qt_ads(&mut self) {
+        if self.qt_ads.as_mut().is_some_and(QtAds::restore) {
+            self.qt_ads = None;
         }
+    }
+
+    pub fn restore_all(&mut self) {
+        self.restore_qt_ads();
         if self.original.is_empty() {
             return;
         }
