@@ -18,6 +18,10 @@ use std::time::{Duration, Instant};
 
 use log::{debug, warn};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+    DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, CreateRoundRectRgn, DeleteObject, GetWindowRgnBox, RGN_ERROR, SetWindowRgn,
 };
@@ -152,6 +156,10 @@ impl QtAds {
         if get_style(self.main) as u32 & FRAME_STYLE != 0 {
             at_normal_size(self.main, || remove_frame(self.main, slot));
         }
+        // KakaoTalk asks for round corners, which makes DWM draw a border and
+        // shadow even without a frame. The value cannot be read back and
+        // KakaoTalk may set it again, so override it every time.
+        set_corners(self.main, DWMWCP_DONOTROUND);
 
         if is_zoomed(self.main) {
             // KakaoTalk pins its content to the work area while maximized, so
@@ -212,6 +220,7 @@ impl QtAds {
         let _dpi = PhysicalPixels::enter();
         at_normal_size(self.main, || {
             set_region(self.main, None);
+            set_corners(self.main, DWMWCP_ROUND);
             if let Some(mut client) = window_rect(self.main) {
                 client.bottom -= slot;
                 let window = frame::expand(client, frame::margins(window_dpi(self.main)));
@@ -394,6 +403,19 @@ fn client_rect_on_screen(hwnd: HWND) -> Option<RECT> {
         right: origin.x + client.right,
         bottom: origin.y + client.bottom,
     })
+}
+
+fn set_corners(hwnd: HWND, preference: DWM_WINDOW_CORNER_PREFERENCE) {
+    // SAFETY: `preference` is live and its size matches the attribute. Fails
+    // harmlessly before Windows 11.
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const preference).cast(),
+            size_of_val(&preference) as u32,
+        )
+    };
 }
 
 fn set_style(hwnd: HWND, style: u32, rect: RECT) {

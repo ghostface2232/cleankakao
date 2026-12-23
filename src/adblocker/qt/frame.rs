@@ -10,10 +10,7 @@ use std::thread;
 
 use log::warn;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmGetWindowAttribute,
-    DwmSetWindowAttribute,
-};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWCP_ROUND, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     CreateSolidBrush, DeleteObject, FillRect, GetDC, GetPixel, HDC, InvalidateRect, ReleaseDC,
 };
@@ -33,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use super::{PhysicalPixels, REGION_LOCK, Region, region_box, set_region};
+use super::{PhysicalPixels, REGION_LOCK, Region, region_box, set_corners, set_region};
 use crate::adblocker::{is_iconic, is_window, window_pid, window_rect};
 use crate::win32::is_window_visible;
 
@@ -148,16 +145,7 @@ fn run(main: HWND, report: impl FnOnce(Option<HWND>)) {
     FRAME.set(frame);
     report(Some(frame));
 
-    let corner = DWMWCP_ROUND;
-    // SAFETY: `corner` is live and its size matches the attribute.
-    let _ = unsafe {
-        DwmSetWindowAttribute(
-            frame,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&raw const corner).cast(),
-            size_of_val(&corner) as u32,
-        )
-    };
+    set_corners(frame, DWMWCP_ROUND);
 
     let pid = window_pid(main);
     let hooks = [
